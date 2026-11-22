@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import time
 import uuid
 from contextlib import nullcontext
@@ -33,6 +34,26 @@ class IngredientInput(BaseModel):
     query: str = Field(min_length=1, max_length=200)
     grams: Decimal = Field(gt=0, le=100000, allow_inf_nan=False)
     candidate_ref: str | None = None
+
+
+CookwareKind = Literal["pot", "pan", "bowl", "other"]
+
+
+def _cookware_weight_mg(grams: Decimal) -> int:
+    weight = _number(grams, "Масса пустой посуды")
+    if weight < Decimal("0.001") or weight != weight.quantize(Decimal("0.001")):
+        raise WorkflowError("Укажи массу пустой посуды в граммах с точностью до 0,001 г.")
+    return int(weight * 1000)
+
+
+def _cookware_record(row: sqlite3.Row) -> dict:
+    return {
+        "cookware_ref": row["cookware_ref"],
+        "name": row["name"],
+        "kind": row["kind"],
+        "empty_weight_grams": str(Decimal(row["empty_weight_mg"]) / 1000),
+        "revision": row["revision"],
+    }
 
 
 def _number(value: object, label: str, *, zero: bool = False, maximum: str = "100000") -> Decimal:
@@ -172,6 +193,55 @@ class FatSecretMCPService:
         accounts = self._accounts()
         return {"group": self._group()["name"], "accounts": list(accounts.values()),
                 "account_count": len(accounts), "account_management": "Подключение и отключение аккаунтов — в Telegram-боте."}
+
+    async def list_cookware(self, query: str = "", kind: CookwareKind | None = None) -> dict:
+        """List or search the group's empty cookware weights in grams. Use this to look up tare for a recipe."""
+        self._group()
+        tokens = normalize_title(query).split()
+        items = [
+            _cookware_record(row) for row in self.storage.list_cookware(self.group_id)
+            if (kind is None or row["kind"] == kind) and all(token in row["normalized_name"] for token in tokens)
+        ]
+        return {"cookware": items, "total": len(items)}
+
+    async def create_cookware(self, name: str, kind: CookwareKind, empty_weight_grams: Decimal) -> dict:
+        """Save a known empty weight for a pot, pan, bowl or other cookware. Same name, kind and weight reuse the record."""
+        self._group()
+        name = _text(name, "Название посуды")
+        weight = _cookware_weight_mg(empty_weight_grams)
+        row, created = self.storage.create_cookware(self.group_id, name, kind, weight)
+        if row["empty_weight_mg"] != weight:
+            raise WorkflowError("Посуда с таким названием и типом уже есть с другой массой. Открой запись для изменения.")
+        return {"cookware": _cookware_record(row), "created": created}
+
+    async def update_cookware(
+        self, cookware_ref: str, revision: int, name: str | None = None,
+        kind: CookwareKind | None = None, empty_weight_grams: Decimal | None = None,
+    ) -> dict:
+        """Edit existing cookware using its reference and revision from list_cookware. Omitted fields stay as saved."""
+        self._group()
+        if name is None and kind is None and empty_weight_grams is None:
+            raise WorkflowError("Укажи новое название, тип или массу посуды.")
+        name = _text(name, "Название посуды") if name is not None else None
+        weight = _cookware_weight_mg(empty_weight_grams) if empty_weight_grams is not None else None
+        try:
+            row = self.storage.update_cookware(self.group_id, cookware_ref, revision, name, kind, weight)
+        except sqlite3.IntegrityError as exc:
+            if exc.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+                raise
+            raise WorkflowError("Посуда с таким названием и типом уже есть.") from None
+        if row is None:
+            raise WorkflowError("Запись посуды недоступна или изменилась. Обнови список.")
+        return {"cookware": _cookware_record(row)}
+
+    async def delete_cookware(self, cookware_ref: str, revision: int, confirmed: bool = False) -> dict:
+        """Delete an exact cookware record. Show its name and empty weight and obtain explicit user confirmation first."""
+        self._group()
+        if not confirmed:
+            raise WorkflowError("Покажи название и массу посуды и получи подтверждение удаления.")
+        if not self.storage.delete_cookware(self.group_id, cookware_ref, revision):
+            raise WorkflowError("Запись посуды недоступна или изменилась. Обнови список.")
+        return {"deleted": True}
 
     async def list_recipes(self, query: str = "", limit: int = 20, offset: int = 0) -> dict:
         """Read fresh group recipes; search by title. Keep recipe_ref internal to the chat."""

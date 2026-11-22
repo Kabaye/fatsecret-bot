@@ -27,7 +27,7 @@ from .portions import grams_from_portion, is_bare_weight_portion
 
 
 INVITE_ALPHABET = string.ascii_uppercase.replace("O", "").replace("I", "") + "23456789"
-STORAGE_SCHEMA_VERSION = 4
+STORAGE_SCHEMA_VERSION = 5
 MAX_GROUP_MEMBERS = 2
 
 
@@ -201,6 +201,18 @@ class Storage:
                 telegram_id INTEGER NOT NULL REFERENCES telegram_users(telegram_id) ON DELETE CASCADE,
                 joined_at TEXT NOT NULL,
                 PRIMARY KEY (group_id, telegram_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS cookware (
+                group_id TEXT NOT NULL REFERENCES recipe_groups(id) ON DELETE CASCADE,
+                cookware_ref TEXT NOT NULL,
+                name TEXT NOT NULL,
+                normalized_name TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('pot', 'pan', 'bowl', 'other')),
+                empty_weight_mg INTEGER NOT NULL CHECK (empty_weight_mg BETWEEN 1 AND 100000000),
+                revision INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY (group_id, cookware_ref),
+                UNIQUE (group_id, kind, normalized_name)
             );
 
             CREATE TABLE IF NOT EXISTS fatsecret_accounts (
@@ -778,6 +790,53 @@ class Storage:
             "SELECT id FROM recipe_groups ORDER BY created_at ASC, rowid ASC"
         ).fetchall()
         return [row["id"] for row in rows]
+
+    def list_cookware(self, group_id: str) -> list[sqlite3.Row]:
+        return self._conn.execute(
+            "SELECT * FROM cookware WHERE group_id = ? ORDER BY kind, normalized_name",
+            (group_id,),
+        ).fetchall()
+
+    def create_cookware(self, group_id: str, name: str, kind: str, weight_mg: int) -> tuple[sqlite3.Row, bool]:
+        normalized = normalize_title(name)
+        with self._conn:
+            result = self._conn.execute(
+                """
+                INSERT INTO cookware (group_id, cookware_ref, name, normalized_name, kind, empty_weight_mg)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT (group_id, kind, normalized_name) DO NOTHING
+                """,
+                (group_id, uuid.uuid4().hex, name, normalized, kind, weight_mg),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM cookware WHERE group_id = ? AND kind = ? AND normalized_name = ?",
+                (group_id, kind, normalized),
+            ).fetchone()
+        return row, result.rowcount == 1
+
+    def update_cookware(
+        self, group_id: str, cookware_ref: str, revision: int,
+        name: str | None, kind: str | None, weight_mg: int | None,
+    ) -> sqlite3.Row | None:
+        with self._conn:
+            return self._conn.execute(
+                """
+                UPDATE cookware SET name = COALESCE(?, name), normalized_name = COALESCE(?, normalized_name),
+                    kind = COALESCE(?, kind), empty_weight_mg = COALESCE(?, empty_weight_mg), revision = revision + 1
+                WHERE group_id = ? AND cookware_ref = ? AND revision = ?
+                RETURNING *
+                """,
+                (name, normalize_title(name) if name is not None else None, kind, weight_mg,
+                 group_id, cookware_ref, revision),
+            ).fetchone()
+
+    def delete_cookware(self, group_id: str, cookware_ref: str, revision: int) -> bool:
+        with self._conn:
+            result = self._conn.execute(
+                "DELETE FROM cookware WHERE group_id = ? AND cookware_ref = ? AND revision = ?",
+                (group_id, cookware_ref, revision),
+            )
+        return result.rowcount == 1
 
     def list_groups_for_user(self, telegram_id: int) -> list[RecipeGroup]:
         """Return groups that a Telegram user belongs to."""

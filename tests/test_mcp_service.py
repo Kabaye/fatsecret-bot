@@ -312,7 +312,7 @@ def test_authenticated_http_mcp_protocol_and_tool_schemas(setup):
     from fatsecret_bot.mcp_config import MCPConfig
     from fatsecret_bot.mcp_server import TOOLS, build_http_app
 
-    storage, engine, service, _, _ = setup
+    storage, engine, service, _, other_group_id = setup
     config = MCPConfig(service.group_id, "synthetic-connection-key-1234567890", "http://127.0.0.1:8765")
     app = build_http_app(storage, engine, config)
 
@@ -365,6 +365,50 @@ def test_authenticated_http_mcp_protocol_and_tool_schemas(setup):
                 result = await rpc("tools/call", {"name": "get_group", "arguments": {}})
                 assert result["structuredContent"]["group"] == "Test group"
                 assert "synthetic-password" not in str(result)
+
+                async def cookware_tool(name, arguments):
+                    return await rpc("tools/call", {"name": name, "arguments": arguments})
+
+                definition = {"name": "Test pot", "kind": "pot", "empty_weight_grams": "900.125"}
+                created = (await cookware_tool("create_cookware", definition))["structuredContent"]
+                assert created["created"]
+                record = created["cookware"]
+                ref = {"cookware_ref": record["cookware_ref"], "revision": record["revision"]}
+                duplicate = await cookware_tool("create_cookware", {**definition, "name": "TEST  POT"})
+                assert duplicate["structuredContent"] == {"cookware": record, "created": False}
+                conflict = await cookware_tool("create_cookware", {**definition, "empty_weight_grams": "901"})
+                assert conflict["isError"]
+                invalid = await cookware_tool("create_cookware", {**definition, "empty_weight_grams": "0"})
+                assert invalid["isError"]
+
+                # Read committed data from a separate connection and verify group isolation.
+                reopened = Storage(storage.path)
+                try:
+                    same_group = FatSecretMCPService(reopened, engine, service.group_id)
+                    assert (await same_group.list_cookware("test"))["cookware"] == [record]
+                    other = FatSecretMCPService(reopened, engine, other_group_id)
+                    assert (await other.list_cookware())["cookware"] == []
+                    with pytest.raises(WorkflowError, match="недоступна"):
+                        await other.update_cookware(**ref, empty_weight_grams=800)
+                    with pytest.raises(WorkflowError, match="недоступна"):
+                        await other.delete_cookware(**ref, confirmed=True)
+                finally:
+                    reopened.close()
+
+                updated = await cookware_tool("update_cookware", {**ref, "name": "Test pan", "kind": "pan"})
+                new_record = updated["structuredContent"]["cookware"]
+                assert new_record["empty_weight_grams"] == definition["empty_weight_grams"]
+                assert new_record["cookware_ref"] == record["cookware_ref"]
+                assert new_record["revision"] == record["revision"] + 1
+                assert (await cookware_tool("list_cookware", {"kind": "pot"}))["structuredContent"]["total"] == 0
+                assert (await cookware_tool("list_cookware", {"query": "PAN"}))["structuredContent"]["cookware"] == [new_record]
+                assert (await cookware_tool("update_cookware", {**ref, "name": "Stale"}))["isError"]
+                assert (await cookware_tool("delete_cookware", {**ref, "confirmed": True}))["isError"]
+                ref["revision"] = new_record["revision"]
+                assert (await cookware_tool("delete_cookware", ref))["isError"]
+                assert (await cookware_tool("delete_cookware", {**ref, "confirmed": True}))["structuredContent"] == {"deleted": True}
+                assert (await cookware_tool("list_cookware", {}))["structuredContent"]["total"] == 0
+
                 refused = await rpc("tools/call", {"name": "confirm_action", "arguments": {"action_ref": "unknown", "revision": 1}})
                 assert refused["isError"]
                 assert "подтверждение" in refused["content"][0]["text"]
