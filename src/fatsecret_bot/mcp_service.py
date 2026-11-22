@@ -19,7 +19,7 @@ from .models import CustomFoodDefinition, Ingredient, MAX_RECIPE_STEPS, Recipe
 from .portions import grams_from_portion
 from .recipe_compare import recipe_fingerprint
 from .recipe_text import recipe_export_payload
-from .storage import Storage, normalize_title
+from .storage import Storage, normalize_alias, normalize_title, unique_aliases
 from .sync import (
     RecipeSyncEngine, ResolvedRecipeListItem, recipe_cooked_weight_from_description,
 )
@@ -37,6 +37,27 @@ class IngredientInput(BaseModel):
 
 
 CookwareKind = Literal["pot", "pan", "bowl", "other"]
+MAX_ALIASES = 20
+
+
+def _validated_aliases(aliases: list[str]) -> list[str]:
+    if len(aliases) > MAX_ALIASES:
+        raise WorkflowError(f"Укажи не больше {MAX_ALIASES} альтернативных названий.")
+    return unique_aliases(_text(alias, "Альтернативное название") for alias in aliases)
+
+
+def _matches_names(tokens: list[str], name: str, aliases: list[str]) -> bool:
+    return not tokens or any(all(token in normalized for token in tokens)
+                             for normalized in map(normalize_alias, (name, *aliases)))
+
+
+def _recipe_identities(recipe: Recipe) -> set[tuple[str, str]]:
+    return {(key, remote_id) for key, ids in recipe.remote_ids_by_account.items() for remote_id in ids} | set(recipe.remote_ids.items())
+
+
+def _recipe_aliases(recipe: Recipe, index: dict[tuple[str, str], list[str]]) -> list[str]:
+    aliases = unique_aliases(alias for identity in sorted(_recipe_identities(recipe)) for alias in index.get(identity, []))
+    return sorted(aliases, key=normalize_alias)
 
 
 def _cookware_weight_mg(grams: Decimal) -> int:
@@ -52,6 +73,7 @@ def _cookware_record(row: sqlite3.Row) -> dict:
         "name": row["name"],
         "kind": row["kind"],
         "empty_weight_grams": str(Decimal(row["empty_weight_mg"]) / 1000),
+        "aliases": json.loads(row["aliases_json"]),
         "revision": row["revision"],
     }
 
@@ -195,37 +217,47 @@ class FatSecretMCPService:
                 "account_count": len(accounts), "account_management": "Подключение и отключение аккаунтов — в Telegram-боте."}
 
     async def list_cookware(self, query: str = "", kind: CookwareKind | None = None) -> dict:
-        """List or search the group's empty cookware weights in grams. Use this to look up tare for a recipe."""
+        """Find empty cookware weights by name or alias in the group. Use this to look up tare for a recipe."""
         self._group()
-        tokens = normalize_title(query).split()
-        items = [
-            _cookware_record(row) for row in self.storage.list_cookware(self.group_id)
-            if (kind is None or row["kind"] == kind) and all(token in row["normalized_name"] for token in tokens)
-        ]
+        tokens = normalize_alias(query).split()
+        items = []
+        for row in self.storage.list_cookware(self.group_id):
+            if kind is not None and row["kind"] != kind:
+                continue
+            record = _cookware_record(row)
+            if _matches_names(tokens, record["name"], record["aliases"]):
+                items.append(record)
         return {"cookware": items, "total": len(items)}
 
-    async def create_cookware(self, name: str, kind: CookwareKind, empty_weight_grams: Decimal) -> dict:
-        """Save a known empty weight for a pot, pan, bowl or other cookware. Same name, kind and weight reuse the record."""
+    async def create_cookware(
+        self, name: str, kind: CookwareKind, empty_weight_grams: Decimal, aliases: list[str] | None = None,
+    ) -> dict:
+        """Save cookware's empty weight and optional aliases. Identical requests reuse the record."""
         self._group()
         name = _text(name, "Название посуды")
         weight = _cookware_weight_mg(empty_weight_grams)
-        row, created = self.storage.create_cookware(self.group_id, name, kind, weight)
+        aliases = _validated_aliases(aliases) if aliases is not None else None
+        row, created = self.storage.create_cookware(self.group_id, name, kind, weight, aliases)
         if row["empty_weight_mg"] != weight:
             raise WorkflowError("Посуда с таким названием и типом уже есть с другой массой. Открой запись для изменения.")
-        return {"cookware": _cookware_record(row), "created": created}
+        record = _cookware_record(row)
+        if aliases is not None and set(map(normalize_alias, aliases)) != set(map(normalize_alias, record["aliases"])):
+            raise WorkflowError("Посуда уже есть с другим списком альтернативных названий. Открой запись для изменения.")
+        return {"cookware": record, "created": created}
 
     async def update_cookware(
         self, cookware_ref: str, revision: int, name: str | None = None,
-        kind: CookwareKind | None = None, empty_weight_grams: Decimal | None = None,
+        kind: CookwareKind | None = None, empty_weight_grams: Decimal | None = None, aliases: list[str] | None = None,
     ) -> dict:
-        """Edit existing cookware using its reference and revision from list_cookware. Omitted fields stay as saved."""
+        """Edit cookware using its reference and revision. `aliases` replaces the saved list; omit it to keep it."""
         self._group()
-        if name is None and kind is None and empty_weight_grams is None:
-            raise WorkflowError("Укажи новое название, тип или массу посуды.")
+        if name is None and kind is None and empty_weight_grams is None and aliases is None:
+            raise WorkflowError("Укажи новое название, тип, массу или список альтернативных названий посуды.")
         name = _text(name, "Название посуды") if name is not None else None
         weight = _cookware_weight_mg(empty_weight_grams) if empty_weight_grams is not None else None
+        aliases = _validated_aliases(aliases) if aliases is not None else None
         try:
-            row = self.storage.update_cookware(self.group_id, cookware_ref, revision, name, kind, weight)
+            row = self.storage.update_cookware(self.group_id, cookware_ref, revision, name, kind, weight, aliases)
         except sqlite3.IntegrityError as exc:
             if exc.sqlite_errorcode != sqlite3.SQLITE_CONSTRAINT_UNIQUE:
                 raise
@@ -244,17 +276,22 @@ class FatSecretMCPService:
         return {"deleted": True}
 
     async def list_recipes(self, query: str = "", limit: int = 20, offset: int = 0) -> dict:
-        """Read fresh group recipes; search by title. Keep recipe_ref internal to the chat."""
+        """Read fresh group recipes and their aliases. Search by official title or a name the group uses."""
         if not 1 <= limit <= 100 or not 0 <= offset <= 10000 or len(query) > 200:
             raise WorkflowError("Некорректные параметры поиска.")
         recipes = await self.engine.load_remote_recipe_index(self.group_id)
-        tokens = normalize_title(query).split()
-        recipes = [r for r in recipes if all(t in normalize_title(r.title) for t in tokens)]
+        tokens = normalize_alias(query).split()
+        index = self.storage.recipe_alias_index(self.group_id)
+        matches = []
+        for recipe in recipes:
+            aliases = _recipe_aliases(recipe, index)
+            if _matches_names(tokens, recipe.title, aliases):
+                matches.append((recipe, aliases))
         accounts = self._accounts()
-        return {"total": len(recipes), "offset": offset, "recipes": [
-            {"recipe_ref": self._save("recipe", asdict(r)), "title": r.title,
+        return {"total": len(matches), "offset": offset, "recipes": [
+            {"recipe_ref": self._save("recipe", asdict(r)), "title": r.title, "aliases": aliases,
              "accounts": [accounts[k] for k in r.remote_ids if k in accounts]}
-            for r in recipes[offset:offset + limit]
+            for r, aliases in matches[offset:offset + limit]
         ]}
 
     async def _live(self, recipe_ref: str) -> Recipe:
@@ -266,6 +303,28 @@ class FatSecretMCPService:
         if current is None or current.remote_ids_by_account != previous.remote_ids_by_account:
             raise WorkflowError("Рецепт изменился или удалён. Обнови список рецептов.")
         return current
+
+    async def update_recipe_aliases(
+        self, recipe_ref: str, add_aliases: list[str] | None = None, remove_aliases: list[str] | None = None,
+    ) -> dict:
+        """Add or remove names the group uses for one recipe from list_recipes. The official title stays the same."""
+        if not add_aliases and not remove_aliases:
+            raise WorkflowError("Укажи альтернативные названия, которые нужно добавить или удалить.")
+        additions = _validated_aliases(add_aliases or [])
+        removals = set(map(normalize_alias, _validated_aliases(remove_aliases or [])))
+        if removals.intersection(map(normalize_alias, additions)):
+            raise WorkflowError("Одно альтернативное название нельзя одновременно добавить и удалить.")
+        recipe = await self._live(recipe_ref)
+        identities = _recipe_identities(recipe)
+        if not identities:
+            raise WorkflowError("Рецепт ещё не найден в подключённых аккаунтах.")
+        existing = _recipe_aliases(recipe, self.storage.recipe_alias_index(self.group_id))
+        kept = [name for name in existing if normalize_alias(name) not in removals]
+        aliases = unique_aliases(kept + additions)
+        if len(aliases) > MAX_ALIASES:
+            raise WorkflowError(f"Для рецепта можно сохранить не больше {MAX_ALIASES} альтернативных названий.")
+        self.storage.set_recipe_aliases(self.group_id, identities, aliases)
+        return {"title": recipe.title, "aliases": sorted(aliases, key=normalize_alias)}
 
     async def get_recipe(self, recipe_ref: str) -> dict:
         """Read every current account version, ingredients, steps and export text."""
@@ -290,7 +349,8 @@ class FatSecretMCPService:
                            "portions": v.recipe.portions, "ingredients": ingredients, "steps": v.recipe.steps,
                            "cooked_weight_grams": recipe_cooked_weight_from_description(v.recipe.description),
                            "export_text": export, "export_error": export_error})
-        return {"title": recipe.title, "variants": result, "choose_version": len({v.fingerprint.digest for v in variants}) > 1}
+        return {"title": recipe.title, "aliases": _recipe_aliases(recipe, self.storage.recipe_alias_index(self.group_id)),
+                "variants": result, "choose_version": len({v.fingerprint.digest for v in variants}) > 1}
 
     async def search_foods(self, query: str, grams: Decimal = Decimal(100), limit: int = 6, offset: int = 0) -> dict:
         """Search foods in all group accounts. Present candidates and ask the user to choose; never pick silently."""

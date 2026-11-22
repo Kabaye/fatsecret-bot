@@ -47,13 +47,16 @@ INSTRUCTIONS = """Работай только с подключённой гру
 Передай положительный чистый вес в cooked_weight_grams. Не вычитай тару из уже указанного чистого веса.
 В справочник вноси измеренную массу пустой посуды. Меняй её по просьбе пользователя. Перед удалением покажи
 точное название и массу, получи подтверждение и передай revision из list_cookware.
+list_recipes и list_cookware ищут и по основному, и по альтернативным названиям. Покажи варианты, если совпало
+несколько записей. Сохраняй названия, которыми пользуется группа, через update_recipe_aliases или update_cookware.
+Для update_cookware передавай весь актуальный список aliases с нужными изменениями. Не показывай технические ссылки.
 """
 
 READ_TOOLS = {"get_group", "list_recipes", "get_recipe", "search_foods", "lookup_barcode", "search_brands", "get_action", "list_drafts", "list_cookware"}
 COOKWARE_TOOLS = {"list_cookware", "create_cookware", "update_cookware", "delete_cookware"}
 TOOLS = (*sorted(READ_TOOLS), "prepare_custom_food", "prepare_recipe", "set_recipe_ingredient",
          "remove_recipe_ingredient", "update_recipe_draft", "prepare_recipe_action", "discard_action", "confirm_action",
-         "create_cookware", "update_cookware", "delete_cookware")
+         "create_cookware", "update_cookware", "delete_cookware", "update_recipe_aliases")
 
 
 def _tool(service: FatSecretMCPService, name: str):
@@ -103,7 +106,7 @@ def build_mcp(storage: Storage, engine: RecipeSyncEngine, config: MCPConfig) -> 
         server.add_tool(_tool(service, name), name=name, structured_output=True,
                         annotations=ToolAnnotations(readOnlyHint=name in READ_TOOLS,
                             destructiveHint=name in {"confirm_action", "delete_cookware"},
-                            idempotentHint=name in READ_TOOLS or name in {"confirm_action", "create_cookware"},
+                            idempotentHint=name in READ_TOOLS or name in {"confirm_action", "create_cookware", "update_recipe_aliases"},
                             openWorldHint=name not in COOKWARE_TOOLS | {"get_action", "list_drafts", "update_recipe_draft", "remove_recipe_ingredient"}))
     return server, provider
 

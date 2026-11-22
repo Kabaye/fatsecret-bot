@@ -7,6 +7,7 @@ import secrets
 import sqlite3
 import string
 import uuid
+from collections.abc import Iterable
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -27,7 +28,7 @@ from .portions import grams_from_portion, is_bare_weight_portion
 
 
 INVITE_ALPHABET = string.ascii_uppercase.replace("O", "").replace("I", "") + "23456789"
-STORAGE_SCHEMA_VERSION = 5
+STORAGE_SCHEMA_VERSION = 6
 MAX_GROUP_MEMBERS = 2
 
 
@@ -41,6 +42,17 @@ class GroupMemberLimitError(ValueError):
 
 def normalize_title(title: str) -> str:
     return " ".join(title.casefold().strip().split())
+
+
+def normalize_alias(name: str) -> str:
+    return normalize_title(name).replace("ё", "е")
+
+
+def unique_aliases(names: Iterable[str]) -> list[str]:
+    unique: dict[str, str] = {}
+    for name in names:
+        unique.setdefault(normalize_alias(name), name)
+    return list(unique.values())
 
 
 def _now() -> str:
@@ -211,8 +223,18 @@ class Storage:
                 kind TEXT NOT NULL CHECK (kind IN ('pot', 'pan', 'bowl', 'other')),
                 empty_weight_mg INTEGER NOT NULL CHECK (empty_weight_mg BETWEEN 1 AND 100000000),
                 revision INTEGER NOT NULL DEFAULT 1,
+                aliases_json TEXT NOT NULL DEFAULT '[]',
                 PRIMARY KEY (group_id, cookware_ref),
                 UNIQUE (group_id, kind, normalized_name)
+            );
+
+            CREATE TABLE IF NOT EXISTS recipe_aliases (
+                group_id TEXT NOT NULL REFERENCES recipe_groups(id) ON DELETE CASCADE,
+                account_key TEXT NOT NULL,
+                remote_recipe_id TEXT NOT NULL,
+                alias TEXT NOT NULL,
+                normalized_alias TEXT NOT NULL,
+                PRIMARY KEY (group_id, account_key, remote_recipe_id, normalized_alias)
             );
 
             CREATE TABLE IF NOT EXISTS fatsecret_accounts (
@@ -401,6 +423,7 @@ class Storage:
         self._ensure_column("recipes", "group_id", "TEXT")
         self._ensure_column("recipes", "steps", "TEXT NOT NULL DEFAULT '[]'")
         self._ensure_column("ingredients", "grams", "TEXT")
+        self._ensure_column("cookware", "aliases_json", "TEXT NOT NULL DEFAULT '[]'")
         self._ensure_column("recipe_list_runs", "replaced_recipe_id", "TEXT")
         self._conn.execute("DROP INDEX IF EXISTS idx_recipes_normalized_title")
         self._conn.execute(
@@ -797,16 +820,18 @@ class Storage:
             (group_id,),
         ).fetchall()
 
-    def create_cookware(self, group_id: str, name: str, kind: str, weight_mg: int) -> tuple[sqlite3.Row, bool]:
+    def create_cookware(
+        self, group_id: str, name: str, kind: str, weight_mg: int, aliases: list[str] | None = None,
+    ) -> tuple[sqlite3.Row, bool]:
         normalized = normalize_title(name)
         with self._conn:
             result = self._conn.execute(
                 """
-                INSERT INTO cookware (group_id, cookware_ref, name, normalized_name, kind, empty_weight_mg)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO cookware (group_id, cookware_ref, name, normalized_name, kind, empty_weight_mg, aliases_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (group_id, kind, normalized_name) DO NOTHING
                 """,
-                (group_id, uuid.uuid4().hex, name, normalized, kind, weight_mg),
+                (group_id, uuid.uuid4().hex, name, normalized, kind, weight_mg, json.dumps(aliases or [], ensure_ascii=False)),
             )
             row = self._conn.execute(
                 "SELECT * FROM cookware WHERE group_id = ? AND kind = ? AND normalized_name = ?",
@@ -816,17 +841,19 @@ class Storage:
 
     def update_cookware(
         self, group_id: str, cookware_ref: str, revision: int,
-        name: str | None, kind: str | None, weight_mg: int | None,
+        name: str | None, kind: str | None, weight_mg: int | None, aliases: list[str] | None = None,
     ) -> sqlite3.Row | None:
         with self._conn:
             return self._conn.execute(
                 """
                 UPDATE cookware SET name = COALESCE(?, name), normalized_name = COALESCE(?, normalized_name),
-                    kind = COALESCE(?, kind), empty_weight_mg = COALESCE(?, empty_weight_mg), revision = revision + 1
+                    kind = COALESCE(?, kind), empty_weight_mg = COALESCE(?, empty_weight_mg),
+                    aliases_json = COALESCE(?, aliases_json), revision = revision + 1
                 WHERE group_id = ? AND cookware_ref = ? AND revision = ?
                 RETURNING *
                 """,
                 (name, normalize_title(name) if name is not None else None, kind, weight_mg,
+                 json.dumps(aliases, ensure_ascii=False) if aliases is not None else None,
                  group_id, cookware_ref, revision),
             ).fetchone()
 
@@ -837,6 +864,52 @@ class Storage:
                 (group_id, cookware_ref, revision),
             )
         return result.rowcount == 1
+
+    def recipe_alias_index(self, group_id: str) -> dict[tuple[str, str], list[str]]:
+        rows = self._conn.execute(
+            """
+            SELECT account_key, remote_recipe_id, alias FROM recipe_aliases
+            WHERE group_id = ? ORDER BY normalized_alias, alias
+            """,
+            (group_id,),
+        )
+        index: dict[tuple[str, str], list[str]] = {}
+        for row in rows:
+            index.setdefault((row["account_key"], row["remote_recipe_id"]), []).append(row["alias"])
+        return index
+
+    def set_recipe_aliases(self, group_id: str, identities: set[tuple[str, str]], aliases: list[str]) -> None:
+        with self._conn:
+            self._delete_recipe_aliases(group_id, identities)
+            self._insert_recipe_aliases(group_id, identities, aliases)
+
+    def _delete_recipe_aliases(self, group_id: str, identities: set[tuple[str, str]]) -> None:
+        self._conn.executemany(
+            "DELETE FROM recipe_aliases WHERE group_id = ? AND account_key = ? AND remote_recipe_id = ?",
+            [(group_id, account_key, remote_id) for account_key, remote_id in identities],
+        )
+
+    def _insert_recipe_aliases(self, group_id: str, identities: set[tuple[str, str]], aliases: list[str]) -> None:
+        self._conn.executemany(
+            """
+            INSERT INTO recipe_aliases (group_id, account_key, remote_recipe_id, alias, normalized_alias)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (group_id, account_key, remote_recipe_id, normalized_alias) DO NOTHING
+            """,
+            [(group_id, account_key, remote_id, alias, normalize_alias(alias))
+             for account_key, remote_id in identities for alias in aliases],
+        )
+
+    def _move_recipe_aliases(
+        self, group_id: str, old: set[tuple[str, str]], new: set[tuple[str, str]],
+    ) -> None:
+        if not old:
+            return
+        index = self.recipe_alias_index(group_id)
+        aliases = unique_aliases(alias for identity in sorted(old) for alias in index.get(identity, []))
+        if aliases:
+            self._insert_recipe_aliases(group_id, new, aliases)
+            self._delete_recipe_aliases(group_id, old - new)
 
     def list_groups_for_user(self, telegram_id: int) -> list[RecipeGroup]:
         """Return groups that a Telegram user belongs to."""
@@ -2508,6 +2581,12 @@ class Storage:
                     (canonical_recipe_id, account_key, remote_id, version, now),
                 )
 
+            self._move_recipe_aliases(
+                run["group_id"],
+                {(account["account_key"], remote_id) for account in run["accounts"]
+                 for remote_id in account["old_remote_ids"]},
+                set(remote_ids.items()),
+            )
             for account in run["accounts"]:
                 account_key = str(account["account_key"])
                 new_remote_id = remote_ids[account_key]
@@ -2548,12 +2627,16 @@ class Storage:
         version: int,
         recipe: Recipe,
         fingerprint: RecipeFingerprint,
+        *,
+        group_id: str | None,
+        persist_mapping: bool,
     ) -> None:
         """Atomically replace a mapping, store its verified snapshot, and finish the swap."""
         now = _now()
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            self.set_remote_recipe_id(recipe_id, account_key, remote_recipe_id, version)
+            if persist_mapping:
+                self.set_remote_recipe_id(recipe_id, account_key, remote_recipe_id, version)
             self._conn.execute(
                 """
                 INSERT INTO remote_recipe_snapshots(
@@ -2593,10 +2676,16 @@ class Storage:
                 (run_id,),
             ).fetchone()
             if old_row is not None and str(old_row["old_remote_id"]) != remote_recipe_id:
-                self._conn.execute(
-                    "DELETE FROM remote_recipe_snapshots WHERE account_key = ? AND remote_recipe_id = ?",
-                    (account_key, str(old_row["old_remote_id"])),
-                )
+                if group_id is not None:
+                    self._move_recipe_aliases(
+                        group_id, {(account_key, str(old_row["old_remote_id"]))},
+                        {(account_key, remote_recipe_id)},
+                    )
+                if persist_mapping:
+                    self._conn.execute(
+                        "DELETE FROM remote_recipe_snapshots WHERE account_key = ? AND remote_recipe_id = ?",
+                        (account_key, str(old_row["old_remote_id"])),
+                    )
             self._conn.commit()
         except Exception:
             self._conn.rollback()

@@ -3561,6 +3561,7 @@ def test_edit_recipe_from_list_preserves_metadata_and_replaces_all_account_versi
         source.recipes[source_recipe.id] = source_recipe
         target.recipes[target_recipe.id] = target_recipe
         target.recipes[duplicate_recipe.id] = duplicate_recipe
+        storage.set_recipe_aliases("group", {("tg11", source_recipe.id), ("tg22", target_recipe.id)}, ["Завтрак"])
         engine = RecipeSyncEngine(storage, _device())
         engine._build_clients = lambda group_id=None: {  # type: ignore[method-assign]
             "tg11": source,
@@ -3611,6 +3612,9 @@ def test_edit_recipe_from_list_preserves_metadata_and_replaces_all_account_versi
             assert [ingredient.title for ingredient in remote.ingredients] == ["Яйцо", "Сыр"]
         stored = storage.get_recipe(result.recipe_id)
         assert stored is not None
+        assert storage.recipe_alias_index("group") == {
+            (key, remote_id): ["Завтрак"] for key, remote_id in stored.remote_ids.items()
+        }
         assert stored.description.startswith(
             "Описание из FatSecret\nПоследняя синхронизация: "
         )
@@ -5106,6 +5110,7 @@ def test_sync_live_recipe_swap_does_not_depend_on_deleting_old_ingredients(tmp_p
         )
         source = FakeFatSecretClient(source_recipe, account_key="tg11")
         target = FakeFatSecretClient(target_recipe, account_key="tg22", ingredient_delete_ok=False)
+        storage.set_recipe_aliases("group", {("tg22", "222")}, ["Завтрак"])
         engine = RecipeSyncEngine(storage, _device())
         engine._build_clients = lambda group_id=None: {"tg11": source, "tg22": target}  # type: ignore[method-assign]
 
@@ -5115,6 +5120,7 @@ def test_sync_live_recipe_swap_does_not_depend_on_deleting_old_ingredients(tmp_p
         assert target.deleted_ingredient_ids == []
         assert target.deleted_recipe_ids == ["222"]
         assert synced.remote_ids == {"tg11": "111", "tg22": "222-created-1"}
+        assert storage.recipe_alias_index("group") == {("tg22", "222-created-1"): ["Завтрак"]}
     finally:
         storage.close()
 

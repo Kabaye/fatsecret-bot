@@ -15,6 +15,28 @@ def test_normalize_title_collapses_case_and_spaces() -> None:
     assert normalize_title("  Курица   В Соусе ") == normalize_title("курица в соусе")
 
 
+def test_alias_migration_preserves_existing_cookware(tmp_path) -> None:
+    path = tmp_path / "bot.sqlite3"
+    storage = Storage(path)
+    storage.register_user(11, "Synthetic owner")
+    group = storage.create_group(11, "Synthetic group")
+    original, _ = storage.create_cookware(group.id, "Test bowl", "bowl", 240000)
+    storage.close()
+
+    with sqlite3.connect(path) as old:
+        old.execute("ALTER TABLE cookware DROP COLUMN aliases_json")
+        old.execute("DROP TABLE recipe_aliases")
+        old.execute("PRAGMA user_version = 5")
+
+    migrated = Storage(path)
+    try:
+        after = migrated.list_cookware(group.id)
+        assert [dict(row) for row in after] == [dict(original)]
+        assert migrated.recipe_alias_index(group.id) == {}
+    finally:
+        migrated.close()
+
+
 def test_custom_food_run_journals_each_account_before_remote_ids(tmp_path) -> None:
     storage = Storage(tmp_path / "bot.sqlite3")
     try:
@@ -491,7 +513,7 @@ def test_migration_normalizes_legacy_zero_portion_gram_ingredients(tmp_path) -> 
         assert recipe.ingredients[0].amount == Decimal("0.05")
         assert recipe.ingredients[0].portion_description == "100г"
         assert recipe.ingredients[0].grams == Decimal("5")
-        assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == 6
     finally:
         storage.close()
 
@@ -801,7 +823,7 @@ def test_version_one_account_migration_preserves_credentials_session_and_group(t
         assert storage.fatsecret_account_owner("tg11") == 11
         assert storage.fatsecret_account_group_id("tg11") == "g1"
         assert storage.get_fatsecret_session("tg11") == FatSecretSession("server", "device", "secret")
-        assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == 6
     finally:
         storage.close()
 

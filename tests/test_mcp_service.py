@@ -313,6 +313,7 @@ def test_authenticated_http_mcp_protocol_and_tool_schemas(setup):
     from fatsecret_bot.mcp_server import TOOLS, build_http_app
 
     storage, engine, service, _, other_group_id = setup
+    recipe = live_recipe(engine, service.group_id, list(service._accounts()))
     config = MCPConfig(service.group_id, "synthetic-connection-key-1234567890", "http://127.0.0.1:8765")
     app = build_http_app(storage, engine, config)
 
@@ -366,26 +367,27 @@ def test_authenticated_http_mcp_protocol_and_tool_schemas(setup):
                 assert result["structuredContent"]["group"] == "Test group"
                 assert "synthetic-password" not in str(result)
 
-                async def cookware_tool(name, arguments):
+                async def call_tool(name, arguments):
                     return await rpc("tools/call", {"name": name, "arguments": arguments})
 
-                definition = {"name": "Test pot", "kind": "pot", "empty_weight_grams": "900.125"}
-                created = (await cookware_tool("create_cookware", definition))["structuredContent"]
+                definition = {"name": "Test pot", "kind": "pot", "empty_weight_grams": "900.125", "aliases": ["Ёмкость", "емкость"]}
+                created = (await call_tool("create_cookware", definition))["structuredContent"]
                 assert created["created"]
                 record = created["cookware"]
                 ref = {"cookware_ref": record["cookware_ref"], "revision": record["revision"]}
-                duplicate = await cookware_tool("create_cookware", {**definition, "name": "TEST  POT"})
+                assert record["aliases"] == ["Ёмкость"]
+                duplicate = await call_tool("create_cookware", {**definition, "name": "TEST  POT"})
                 assert duplicate["structuredContent"] == {"cookware": record, "created": False}
-                conflict = await cookware_tool("create_cookware", {**definition, "empty_weight_grams": "901"})
+                conflict = await call_tool("create_cookware", {**definition, "empty_weight_grams": "901"})
                 assert conflict["isError"]
-                invalid = await cookware_tool("create_cookware", {**definition, "empty_weight_grams": "0"})
+                invalid = await call_tool("create_cookware", {**definition, "empty_weight_grams": "0"})
                 assert invalid["isError"]
 
                 # Read committed data from a separate connection and verify group isolation.
                 reopened = Storage(storage.path)
                 try:
                     same_group = FatSecretMCPService(reopened, engine, service.group_id)
-                    assert (await same_group.list_cookware("test"))["cookware"] == [record]
+                    assert (await same_group.list_cookware("ЕМКОСТЬ"))["cookware"] == [record]
                     other = FatSecretMCPService(reopened, engine, other_group_id)
                     assert (await other.list_cookware())["cookware"] == []
                     with pytest.raises(WorkflowError, match="недоступна"):
@@ -395,19 +397,46 @@ def test_authenticated_http_mcp_protocol_and_tool_schemas(setup):
                 finally:
                     reopened.close()
 
-                updated = await cookware_tool("update_cookware", {**ref, "name": "Test pan", "kind": "pan"})
+                updated = await call_tool("update_cookware", {**ref, "name": "Test pan", "kind": "pan"})
                 new_record = updated["structuredContent"]["cookware"]
                 assert new_record["empty_weight_grams"] == definition["empty_weight_grams"]
+                assert new_record["aliases"] == record["aliases"]
                 assert new_record["cookware_ref"] == record["cookware_ref"]
                 assert new_record["revision"] == record["revision"] + 1
-                assert (await cookware_tool("list_cookware", {"kind": "pot"}))["structuredContent"]["total"] == 0
-                assert (await cookware_tool("list_cookware", {"query": "PAN"}))["structuredContent"]["cookware"] == [new_record]
-                assert (await cookware_tool("update_cookware", {**ref, "name": "Stale"}))["isError"]
-                assert (await cookware_tool("delete_cookware", {**ref, "confirmed": True}))["isError"]
+                assert (await call_tool("list_cookware", {"kind": "pot"}))["structuredContent"]["total"] == 0
+                assert (await call_tool("list_cookware", {"query": "PAN"}))["structuredContent"]["cookware"] == [new_record]
+                assert (await call_tool("update_cookware", {**ref, "aliases": []}))["isError"]
+                assert (await call_tool("delete_cookware", {**ref, "confirmed": True}))["isError"]
                 ref["revision"] = new_record["revision"]
-                assert (await cookware_tool("delete_cookware", ref))["isError"]
-                assert (await cookware_tool("delete_cookware", {**ref, "confirmed": True}))["structuredContent"] == {"deleted": True}
-                assert (await cookware_tool("list_cookware", {}))["structuredContent"]["total"] == 0
+                assert (await call_tool("update_cookware", {**ref, "aliases": []}))["structuredContent"]["cookware"]["aliases"] == []
+                assert (await call_tool("list_cookware", {"query": "емкость"}))["structuredContent"]["total"] == 0
+                ref["revision"] += 1
+                assert (await call_tool("delete_cookware", ref))["isError"]
+                assert (await call_tool("delete_cookware", {**ref, "confirmed": True}))["structuredContent"] == {"deleted": True}
+                assert (await call_tool("list_cookware", {}))["structuredContent"]["total"] == 0
+
+                listed = (await call_tool("list_recipes", {}))["structuredContent"]["recipes"][0]
+                assert listed["aliases"] == []
+                recipe_ref = {"recipe_ref": listed["recipe_ref"]}
+                added = await call_tool("update_recipe_aliases", {**recipe_ref, "add_aliases": ["Яичное блюдо", "яичное блюдо"]})
+                assert added["structuredContent"] == {"title": recipe.title, "aliases": ["Яичное блюдо"]}
+                details = (await call_tool("get_recipe", recipe_ref))["structuredContent"]
+                assert details["aliases"] == ["Яичное блюдо"]
+                foreign = FatSecretMCPService(storage, engine, other_group_id)
+                with pytest.raises(WorkflowError, match="недоступен"):
+                    await foreign.update_recipe_aliases(**recipe_ref, add_aliases=["Wrong group"])
+                assert (await foreign.list_recipes(query="яичное блюдо"))["total"] == 0
+
+                # A rename changes the aggregate recipe ID, but preserves the FatSecret IDs.
+                renamed = replace(recipe, id="renamed", title="New title")
+                engine.load_remote_recipe_index.return_value = [renamed]
+                matches = (await call_tool("list_recipes", {"query": "блюдо яичное"}))["structuredContent"]["recipes"]
+                assert len(matches) == 1 and matches[0]["title"] == renamed.title
+                stale = await call_tool("update_recipe_aliases", {**recipe_ref, "remove_aliases": ["Яичное блюдо"]})
+                assert stale["isError"]
+                removed = await call_tool("update_recipe_aliases", {"recipe_ref": matches[0]["recipe_ref"], "remove_aliases": ["ЯИЧНОЕ БЛЮДО"]})
+                assert removed["structuredContent"]["aliases"] == []
+                assert (await call_tool("list_recipes", {"query": "яичное блюдо"}))["structuredContent"]["total"] == 0
 
                 refused = await rpc("tools/call", {"name": "confirm_action", "arguments": {"action_ref": "unknown", "revision": 1}})
                 assert refused["isError"]

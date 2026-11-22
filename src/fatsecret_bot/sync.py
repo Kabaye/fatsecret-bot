@@ -5057,18 +5057,11 @@ class RecipeSyncEngine:
             resumed_id = str(resumable["new_remote_id"])
             await self._save_recipe_meta_with_readback(client, expected, resumed_id)
             actual = await self._verify_remote_recipe(client, account_key, resumed_id, expected)
-            if persist_mapping:
-                self.storage.complete_recipe_swap(
-                    str(resumable["id"]),
-                    expected.id,
-                    account_key,
-                    resumed_id,
-                    expected.version,
-                    actual,
-                    recipe_fingerprint(actual),
-                )
-            else:
-                self.storage.update_recipe_swap_run(str(resumable["id"]), "completed", new_remote_id=resumed_id)
+            self.storage.complete_recipe_swap(
+                str(resumable["id"]), expected.id, account_key, resumed_id,
+                expected.version, actual, recipe_fingerprint(actual),
+                group_id=expected.group_id, persist_mapping=persist_mapping,
+            )
             return resumed_id, IngredientSyncStats(unchanged=len(expected.ingredients)), True
 
         current = await client.get_recipe(remote_id)
@@ -5110,18 +5103,11 @@ class RecipeSyncEngine:
             await self._save_recipe_meta_with_readback(client, expected, new_remote_id)
             actual = await self._verify_remote_recipe(client, account_key, new_remote_id, expected)
             actual_fingerprint = recipe_fingerprint(actual)
-            if persist_mapping:
-                self.storage.complete_recipe_swap(
-                    run_id,
-                    expected.id,
-                    account_key,
-                    new_remote_id,
-                    expected.version,
-                    actual,
-                    actual_fingerprint,
-                )
-            else:
-                self.storage.update_recipe_swap_run(run_id, "completed", new_remote_id=new_remote_id)
+            self.storage.complete_recipe_swap(
+                run_id, expected.id, account_key, new_remote_id,
+                expected.version, actual, actual_fingerprint,
+                group_id=expected.group_id, persist_mapping=persist_mapping,
+            )
             return new_remote_id, stats, True
         except Exception as exc:
             if new_remote_id and not old_deleted:
