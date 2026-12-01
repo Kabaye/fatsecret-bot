@@ -17,6 +17,8 @@
 
 ## Production release notifications
 
+- Telegram bot audience: `shared`.
+
 Apply this section when the managed release rules call for an announcement.
 
 - A production deployment with user-facing changes is complete only after all eligible bot users receive one polished release notification in Russian, unless the user explicitly suppresses or postpones it.
